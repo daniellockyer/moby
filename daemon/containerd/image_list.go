@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/containerd/containerd/v2/core/content"
 	c8dimages "github.com/containerd/containerd/v2/core/images"
+	"github.com/containerd/containerd/v2/core/snapshots"
 	"github.com/containerd/containerd/v2/pkg/labels"
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/containerd/log"
@@ -30,6 +32,7 @@ import (
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/pkg/errors"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/singleflight"
 )
 
 // Subset of ocispec.Image that only contains Labels
@@ -142,21 +145,28 @@ func (i *ImageService) Images(ctx context.Context, opts imagebackend.ListOptions
 	eg, egCtx := errgroup.WithContext(ctx)
 	eg.SetLimit(runtime.NumCPU() * 2)
 
+	// TODO(thaJeztah): do we need to take multiple snapshotters into account? See https://github.com/moby/moby/issues/45273
+	snapshotter := i.snapshotterService(i.snapshotter)
+	state := &imageListState{
+		containersByManifest: i.containersByManifest(),
+		snapshotUsage:        newSnapshotUsageCache(snapshotter),
+	}
+
 	var (
-		summaries  = make([]imagetypes.Summary, 0, len(imgs))
+		summaries  = make([]imagetypes.Summary, 0, len(uniqueImages))
 		sharedData []sharedSizeData
 		layers     map[digest.Digest]int
 		blobs      map[digest.Digest]int
 	)
 	if opts.SharedSize {
-		sharedData = make([]sharedSizeData, 0, len(imgs))
+		sharedData = make([]sharedSizeData, 0, len(uniqueImages))
 		layers = make(map[digest.Digest]int)
 		blobs = make(map[digest.Digest]int)
 	}
 
 	for _, img := range uniqueImages {
 		eg.Go(func() error {
-			image, multiSummary, err := i.imageSummary(egCtx, img, platformMatcher, opts, tagsByDigest)
+			image, multiSummary, err := i.imageSummary(egCtx, img, platformMatcher, opts, tagsByDigest, state)
 			if err != nil {
 				return err
 			}
@@ -199,17 +209,19 @@ func (i *ImageService) Images(ctx context.Context, opts imagebackend.ListOptions
 	}
 
 	if opts.SharedSize {
-		// TODO(thaJeztah): do we need to take multiple snapshotters into account? See https://github.com/moby/moby/issues/45273
-		snapshotter := i.snapshotterService(i.snapshotter)
 		sizeCache := make(map[digest.Digest]int64)
 		for n, data := range sharedData {
 			sharedSize, err := computeSharedSize(data, layers, blobs, func(d digest.Digest) (int64, error) {
+				if s, ok := state.snapshotUsage.cachedSize(d); ok {
+					return s, nil
+				}
 				if s, ok := sizeCache[d]; ok {
 					return s, nil
 				}
 				usage, err := snapshotter.Usage(ctx, d.String())
 				if err != nil {
 					if cerrdefs.IsNotFound(err) {
+						sizeCache[d] = 0
 						return 0, nil
 					}
 					return 0, err
@@ -227,6 +239,128 @@ func (i *ImageService) Images(ctx context.Context, opts imagebackend.ListOptions
 	sort.Sort(sort.Reverse(byCreated(summaries)))
 
 	return summaries, nil
+}
+
+type imageListState struct {
+	containersByManifest map[digest.Digest][]string
+	snapshotUsage        *snapshotUsageCache
+}
+
+type snapshotNode struct {
+	usage    snapshots.Usage
+	parent   string
+	notFound bool
+}
+
+// snapshotUsageCache deduplicates snapshotter Usage/Stat RPCs across images
+// sharing base layers within a single Images() call.
+type snapshotUsageCache struct {
+	snapshotter snapshots.Snapshotter
+
+	mu    sync.Mutex
+	nodes map[string]snapshotNode
+	sf    singleflight.Group
+}
+
+func newSnapshotUsageCache(snapshotter snapshots.Snapshotter) *snapshotUsageCache {
+	return &snapshotUsageCache{
+		snapshotter: snapshotter,
+		nodes:       make(map[string]snapshotNode),
+	}
+}
+
+func (c *snapshotUsageCache) node(ctx context.Context, key string) (snapshotNode, error) {
+	c.mu.Lock()
+	if n, ok := c.nodes[key]; ok {
+		c.mu.Unlock()
+		return n, nil
+	}
+	c.mu.Unlock()
+
+	v, err, _ := c.sf.Do(key, func() (any, error) {
+		c.mu.Lock()
+		if n, ok := c.nodes[key]; ok {
+			c.mu.Unlock()
+			return n, nil
+		}
+		c.mu.Unlock()
+
+		usage, err := c.snapshotter.Usage(ctx, key)
+		if err != nil {
+			if cerrdefs.IsNotFound(err) {
+				n := snapshotNode{notFound: true}
+				c.mu.Lock()
+				c.nodes[key] = n
+				c.mu.Unlock()
+				return n, nil
+			}
+			return snapshotNode{}, errdefs.System(errors.Wrapf(err, "snapshotter.Usage failed for %s", key))
+		}
+
+		info, err := c.snapshotter.Stat(ctx, key)
+		if err != nil {
+			return snapshotNode{}, errdefs.System(errors.Wrapf(err, "snapshotter.Stat failed for %s", key))
+		}
+
+		n := snapshotNode{
+			usage:  usage,
+			parent: info.Parent,
+		}
+		c.mu.Lock()
+		c.nodes[key] = n
+		c.mu.Unlock()
+		return n, nil
+	})
+	if err != nil {
+		return snapshotNode{}, err
+	}
+	return v.(snapshotNode), nil
+}
+
+func (c *snapshotUsageCache) totalUsage(ctx context.Context, snapshotID string) (snapshots.Usage, error) {
+	var total snapshots.Usage
+	next := snapshotID
+
+	for next != "" {
+		n, err := c.node(ctx, next)
+		if err != nil {
+			return total, err
+		}
+		if n.notFound {
+			return total, errdefs.NotFound(fmt.Errorf("non-existing ancestor of %s: %s", snapshotID, next))
+		}
+		total.Size += n.usage.Size
+		total.Inodes += n.usage.Inodes
+		next = n.parent
+	}
+	return total, nil
+}
+
+// cachedSize returns the cached single-snapshot size if key was already visited
+// during totalUsage. Must be called after concurrent totalUsage calls complete.
+func (c *snapshotUsageCache) cachedSize(d digest.Digest) (int64, bool) {
+	n, ok := c.nodes[d.String()]
+	if !ok {
+		return 0, false
+	}
+	if n.notFound {
+		return 0, true
+	}
+	return n.usage.Size, true
+}
+
+func (i *ImageService) containersByManifest() map[digest.Digest][]string {
+	ctrs := i.containers.List()
+	if len(ctrs) == 0 {
+		return nil
+	}
+	byManifest := make(map[digest.Digest][]string, len(ctrs))
+	for _, c := range ctrs {
+		if c.ImageManifest != nil {
+			byManifest[c.ImageManifest.Digest] = append(byManifest[c.ImageManifest.Digest], c.ID)
+		}
+	}
+	return byManifest
 }
 
 type multiPlatformSummary struct {
@@ -254,6 +388,11 @@ type multiPlatformSummary struct {
 	// BestPlatform is the platform of the best image.
 	BestPlatform ocispec.Platform
 
+	// BestCreated and BestLabels retain the decoded config metadata of Best so
+	// callers don't need to re-read and unmarshal the image config.
+	BestCreated *time.Time
+	BestLabels  map[string]string
+
 	manifestIdentityRefs map[digest.Digest]manifestIdentityRef
 
 	content []ocispec.Descriptor
@@ -264,26 +403,76 @@ type manifestIdentityRef struct {
 	platform ocispec.Platform
 }
 
+func (i *ImageService) inspectPresentDescriptors(ctx context.Context, descs []ocispec.Descriptor, out *[]ocispec.Descriptor) (allPresent bool, totalSize int64, _ error) {
+	allPresent = true
+	for _, desc := range descs {
+		if c8dimages.IsManifestType(desc.MediaType) || c8dimages.IsIndexType(desc.MediaType) {
+			var found bool
+			err := i.walkPresentChildren(ctx, desc, func(_ context.Context, d ocispec.Descriptor) error {
+				found = true
+				totalSize += d.Size
+				*out = append(*out, d)
+				return nil
+			})
+			if err != nil {
+				return false, 0, err
+			}
+			if !found {
+				allPresent = false
+			}
+			continue
+		}
+
+		if _, err := i.content.Info(ctx, desc.Digest); err != nil {
+			if cerrdefs.IsNotFound(err) {
+				allPresent = false
+				continue
+			}
+			return false, 0, err
+		}
+		totalSize += desc.Size
+		*out = append(*out, desc)
+	}
+	return allPresent, totalSize, nil
+}
+
 func (i *ImageService) multiPlatformSummary(ctx context.Context, img c8dimages.Image, platformMatcher platforms.MatchComparer) (*multiPlatformSummary, error) {
+	return i.multiPlatformSummaryWithState(ctx, img, platformMatcher, nil)
+}
+
+func (i *ImageService) multiPlatformSummaryWithState(ctx context.Context, img c8dimages.Image, platformMatcher platforms.MatchComparer, state *imageListState) (*multiPlatformSummary, error) {
+	var containersByManifest map[digest.Digest][]string
+	if state != nil {
+		containersByManifest = state.containersByManifest
+	} else {
+		containersByManifest = i.containersByManifest()
+	}
+
 	var summary multiPlatformSummary
 	err := i.walkReachableImageManifests(ctx, img, func(img *ImageManifest) error {
 		target := img.Target()
 
-		logger := log.G(ctx).WithFields(log.Fields{
-			"image":    img.Name(),
-			"digest":   target.Digest,
-			"manifest": target,
-		})
+		manifestLogger := func() *log.Entry {
+			return log.G(ctx).WithFields(log.Fields{
+				"image":    img.Name(),
+				"digest":   target.Digest,
+				"manifest": target,
+			})
+		}
 
-		available, err := img.CheckContentAvailable(ctx)
-		if err != nil && !cerrdefs.IsNotFound(err) {
-			logger.WithError(err).Warn("checking availability of platform specific manifest failed")
-			return nil
+		mfst, err := img.Manifest(ctx)
+		manifestPresent := true
+		if err != nil {
+			if !cerrdefs.IsNotFound(err) {
+				manifestLogger().WithError(err).Warn("checking availability of platform specific manifest failed")
+				return nil
+			}
+			manifestPresent = false
 		}
 
 		mfstSummary := imagetypes.ManifestSummary{
 			ID:         target.Digest.String(),
-			Available:  available,
+			Available:  manifestPresent,
 			Descriptor: target,
 			Kind:       imagetypes.ManifestKindUnknown,
 		}
@@ -293,16 +482,9 @@ func (i *ImageService) multiPlatformSummary(ctx context.Context, img c8dimages.I
 		}()
 
 		var contentSize int64
-		if err := i.walkPresentChildren(ctx, target, func(ctx context.Context, desc ocispec.Descriptor) error {
-			contentSize += desc.Size
-			summary.content = append(summary.content, desc)
-			return nil
-		}); err == nil {
-			mfstSummary.Size.Content = contentSize
-			summary.TotalSize += contentSize
-			mfstSummary.Size.Total += contentSize
-		} else {
-			logger.WithError(err).Warn("failed to calculate content size")
+		if manifestPresent {
+			contentSize += target.Size
+			summary.content = append(summary.content, target)
 		}
 
 		isPseudo, err := img.IsPseudoImage(ctx)
@@ -313,17 +495,35 @@ func (i *ImageService) multiPlatformSummary(ctx context.Context, img c8dimages.I
 		// the content itself (e.g. corrupted data) or just manifest kind that
 		// we don't know about (yet).
 		if err != nil && !cerrdefs.IsNotFound(err) {
-			logger.WithError(err).Debug("pseudo image check failed")
+			manifestLogger().WithError(err).Debug("pseudo image check failed")
 			return nil
 		}
 
-		logger = logger.WithField("isPseudo", isPseudo)
 		if isPseudo {
+			if manifestPresent {
+				cfgAvail, cfgSize, cfgErr := i.inspectPresentDescriptors(ctx, []ocispec.Descriptor{mfst.Config}, &summary.content)
+				if cfgErr != nil {
+					mfstSummary.Available = false
+					manifestLogger().WithField("isPseudo", isPseudo).WithError(cfgErr).Warn("failed to calculate content size")
+				} else {
+					layersAvail, layersSize, layersErr := i.inspectPresentDescriptors(ctx, mfst.Layers, &summary.content)
+					if layersErr != nil {
+						mfstSummary.Available = false
+						manifestLogger().WithField("isPseudo", isPseudo).WithError(layersErr).Warn("failed to calculate content size")
+					} else {
+						mfstSummary.Available = cfgAvail && layersAvail
+						contentSize += cfgSize + layersSize
+						mfstSummary.Size.Content = contentSize
+						summary.TotalSize += contentSize
+						mfstSummary.Size.Total += contentSize
+					}
+				}
+			}
 			if img.IsAttestation() {
 				if s := target.Annotations[attestation.DockerAnnotationReferenceDigest]; s != "" {
 					dgst, err := digest.Parse(s)
 					if err != nil {
-						logger.WithError(err).Warn("failed to parse attestation digest")
+						manifestLogger().WithField("isPseudo", isPseudo).WithError(err).Warn("failed to parse attestation digest")
 						return nil
 					}
 
@@ -341,18 +541,51 @@ func (i *ImageService) multiPlatformSummary(ctx context.Context, img c8dimages.I
 			mfstSummary.ImageData.Platform = *target.Platform
 		}
 
-		for _, c := range i.containers.List() {
-			if c.ImageManifest != nil && c.ImageManifest.Digest == target.Digest {
-				mfstSummary.ImageData.Containers = append(mfstSummary.ImageData.Containers, c.ID)
-				summary.ContainersCount++
-			}
+		if cids := containersByManifest[target.Digest]; len(cids) > 0 {
+			mfstSummary.ImageData.Containers = slices.Clone(cids)
+			summary.ContainersCount += int64(len(cids))
+		}
+
+		if !manifestPresent {
+			return nil
+		}
+
+		layersAvailable, layersSize, layersErr := i.inspectPresentDescriptors(ctx, mfst.Layers, &summary.content)
+		if layersErr != nil {
+			manifestLogger().WithField("isPseudo", isPseudo).WithError(layersErr).Warn("failed to calculate content size")
+		} else {
+			contentSize += layersSize
 		}
 
 		var dockerImage dockerspec.DockerOCIImage
-		if err := img.ReadConfig(ctx, &dockerImage); err != nil {
-			if !cerrdefs.IsNotFound(err) {
-				logger.WithError(err).Warn("failed to read image config")
+		configPresent := false
+		configDecoded := false
+		configData, cfgErr := content.ReadBlob(ctx, i.content, mfst.Config)
+		if cfgErr != nil {
+			if !cerrdefs.IsNotFound(cfgErr) {
+				manifestLogger().WithField("isPseudo", isPseudo).WithError(errors.Wrap(cfgErr, "failed to read config content")).Warn("failed to read image config")
 			}
+		} else {
+			configPresent = true
+			contentSize += mfst.Config.Size
+			summary.content = append(summary.content, mfst.Config)
+			if unmarshalErr := json.Unmarshal(configData, &dockerImage); unmarshalErr != nil {
+				manifestLogger().WithField("isPseudo", isPseudo).WithError(errors.Wrap(unmarshalErr, "could not deserialize image config")).Warn("failed to read image config")
+			} else {
+				configDecoded = true
+			}
+		}
+
+		if layersErr == nil {
+			mfstSummary.Available = layersAvailable && configPresent
+			mfstSummary.Size.Content = contentSize
+			summary.TotalSize += contentSize
+			mfstSummary.Size.Total += contentSize
+		} else {
+			mfstSummary.Available = false
+		}
+
+		if !configDecoded {
 			// Nothing to report for this platform without its config, so it
 			// can't be the best match.
 			return nil
@@ -362,27 +595,43 @@ func (i *ImageService) multiPlatformSummary(ctx context.Context, img c8dimages.I
 			if target.Platform == nil {
 				mfstSummary.ImageData.Platform = dockerImage.Platform
 			}
-			logger = logger.WithField("platform", mfstSummary.ImageData.Platform)
 		}
 
 		if dockerImage.RootFS.DiffIDs != nil {
 			chainIDs := identity.ChainIDs(dockerImage.RootFS.DiffIDs)
+			if len(chainIDs) > 0 {
+				topChainID := chainIDs[len(chainIDs)-1].String()
+				var (
+					snapshotUsage snapshots.Usage
+					err           error
+				)
+				if state != nil && state.snapshotUsage != nil {
+					snapshotUsage, err = state.snapshotUsage.totalUsage(ctx, topChainID)
+				} else {
+					snapshotUsage, err = calculateSnapshotTotalUsage(ctx, i.snapshotterService(i.snapshotter), topChainID)
+				}
+				if err != nil {
+					if !cerrdefs.IsNotFound(err) {
+						manifestLogger().WithFields(log.Fields{
+							"isPseudo": isPseudo,
+							"platform": mfstSummary.ImageData.Platform,
+							"error":    err,
+						}).Warn("failed to determine platform specific unpacked size")
+					}
+					snapshotUsage = snapshots.Usage{}
+				}
+				unpackedSize := snapshotUsage.Size
 
-			snapshotUsage, err := img.SnapshotUsage(ctx, i.snapshotterService(i.snapshotter))
-			if err != nil {
-				logger.WithFields(log.Fields{"error": err}).Warn("failed to determine platform specific unpacked size")
+				mfstSummary.ImageData.Size.Unpacked = unpackedSize
+				mfstSummary.Size.Total += unpackedSize
+				summary.TotalSize += unpackedSize
 			}
-			unpackedSize := snapshotUsage.Size
-
-			mfstSummary.ImageData.Size.Unpacked = unpackedSize
-			mfstSummary.Size.Total += unpackedSize
-			summary.TotalSize += unpackedSize
 
 			summary.AllChainIDs = append(summary.AllChainIDs, chainIDs...)
 		}
 
 		platform := mfstSummary.ImageData.Platform
-		if available {
+		if mfstSummary.Available {
 			if summary.manifestIdentityRefs == nil {
 				summary.manifestIdentityRefs = map[digest.Digest]manifestIdentityRef{}
 			}
@@ -404,6 +653,8 @@ func (i *ImageService) multiPlatformSummary(ctx context.Context, img c8dimages.I
 			summary.Best = img
 			summary.BestManifest = mfstSummary
 			summary.BestPlatform = platform
+			summary.BestCreated = dockerImage.Created
+			summary.BestLabels = dockerImage.Config.Labels
 		}
 
 		return nil
@@ -427,9 +678,9 @@ func (i *ImageService) multiPlatformSummary(ctx context.Context, img c8dimages.I
 // It also returns the chainIDs of all the layers of the image (including all its platforms).
 // All return values will be nil if the image should be skipped.
 func (i *ImageService) imageSummary(ctx context.Context, img c8dimages.Image, platformMatcher platforms.MatchComparer,
-	opts imagebackend.ListOptions, tagsByDigest map[digest.Digest][]string,
+	opts imagebackend.ListOptions, tagsByDigest map[digest.Digest][]string, state *imageListState,
 ) (*imagetypes.Summary, *multiPlatformSummary, error) {
-	summary, err := i.multiPlatformSummary(ctx, img, platformMatcher)
+	summary, err := i.multiPlatformSummaryWithState(ctx, img, platformMatcher, state)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -456,10 +707,7 @@ func (i *ImageService) imageSummary(ctx context.Context, img c8dimages.Image, pl
 		}, summary, nil
 	}
 
-	image, err := i.singlePlatformImage(ctx, tagsByDigest[best.RealTarget.Digest], best)
-	if err != nil {
-		return nil, nil, err
-	}
+	image := i.singlePlatformImage(ctx, tagsByDigest[best.RealTarget.Digest], summary)
 	image.Size = summary.TotalSize
 	image.Manifests = summary.Manifests
 	target := img.Target
@@ -505,15 +753,10 @@ func (i *ImageService) populateManifestIdentitiesFromCache(ctx context.Context, 
 	}
 }
 
-func (i *ImageService) singlePlatformImage(ctx context.Context, repoTags []string, imageManifest *ImageManifest) (*imagetypes.Summary, error) {
+func (i *ImageService) singlePlatformImage(ctx context.Context, repoTags []string, multi *multiPlatformSummary) *imagetypes.Summary {
 	var repoDigests []string
-	rawImg := imageManifest.Metadata()
+	rawImg := multi.Best.Metadata()
 	target := rawImg.Target.Digest
-
-	logger := log.G(ctx).WithFields(log.Fields{
-		"name":   rawImg.Name,
-		"digest": target,
-	})
 
 	ref, err := reference.ParseNamed(rawImg.Name)
 	if err != nil {
@@ -523,40 +766,29 @@ func (i *ImageService) singlePlatformImage(ctx context.Context, repoTags []strin
 		// TODO: Reconsider when containerd is more strict on image names, see:
 		//       https://github.com/containerd/containerd/issues/7986
 		if !isDanglingImage(rawImg) {
-			logger.WithError(err).Error("failed to parse image name as reference")
+			log.G(ctx).WithFields(log.Fields{
+				"name":   rawImg.Name,
+				"digest": target,
+			}).WithError(err).Error("failed to parse image name as reference")
 			repoTags = append(repoTags, rawImg.Name)
 		}
 	} else {
 		digested, err := reference.WithDigest(reference.TrimNamed(ref), target)
 		if err != nil {
-			logger.WithError(err).Error("failed to create digested reference")
+			log.G(ctx).WithFields(log.Fields{
+				"name":   rawImg.Name,
+				"digest": target,
+			}).WithError(err).Error("failed to create digested reference")
 		} else {
 			repoDigests = append(repoDigests, reference.FamiliarString(digested))
 		}
 	}
-
-	var unpackedSize int64
-	if snapshotUsage, err := imageManifest.SnapshotUsage(ctx, i.snapshotterService(i.snapshotter)); err != nil {
-		log.G(ctx).WithFields(log.Fields{"image": imageManifest.Name(), "error": err}).Warn("failed to calculate unpacked size of image")
-	} else {
-		unpackedSize = snapshotUsage.Size
-	}
-
-	contentSize, err := imageManifest.PresentContentSize(ctx)
-	if err != nil {
-		log.G(ctx).WithFields(log.Fields{"image": imageManifest.Name(), "error": err}).Warn("failed to calculate content size of image")
-	}
-
-	// totalSize is the size of the image's packed layers and snapshots
-	// (unpacked layers) combined.
-	totalSize := contentSize + unpackedSize
 
 	summary := &imagetypes.Summary{
 		ParentID:    rawImg.Labels[imageLabelClassicBuilderParent],
 		ID:          target.String(),
 		RepoDigests: repoDigests,
 		RepoTags:    repoTags,
-		Size:        totalSize,
 		// -1 indicates that the value has not been set (avoids ambiguity
 		// between 0 (default) and "not set". We cannot use a pointer (nil)
 		// for this, as the JSON representation uses "omitempty", which would
@@ -565,26 +797,16 @@ func (i *ImageService) singlePlatformImage(ctx context.Context, repoTags []strin
 		Containers: -1,
 	}
 
-	var cfg configLabels
-	if err := imageManifest.ReadConfig(ctx, &cfg); err != nil {
-		if !cerrdefs.IsNotFound(err) {
-			log.G(ctx).WithFields(log.Fields{
-				"image": imageManifest.Name(),
-				"error": err,
-			}).Warn("failed to read image config")
-		}
+	if multi.BestCreated != nil {
+		summary.Created = multi.BestCreated.Unix()
 	}
-
-	if cfg.Created != nil {
-		summary.Created = cfg.Created.Unix()
-	}
-	if cfg.Config.Labels != nil {
-		summary.Labels = cfg.Config.Labels
+	if multi.BestLabels != nil {
+		summary.Labels = multi.BestLabels
 	} else {
 		summary.Labels = map[string]string{}
 	}
 
-	return summary, nil
+	return summary
 }
 
 type imageFilterFunc func(image c8dimages.Image) bool

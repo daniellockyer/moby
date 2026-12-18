@@ -74,9 +74,11 @@ func (i *ImageService) walkReachableImageManifests(ctx context.Context, img c8di
 	if c8dimages.IsIndexType(desc.MediaType) {
 		return c8dimages.Walk(ctx, c8dimages.HandlerFunc(
 			func(ctx context.Context, desc ocispec.Descriptor) ([]ocispec.Descriptor, error) {
-				err := handleManifest(ctx, desc)
-				if err != nil {
-					return nil, err
+				if c8dimages.IsManifestType(desc.MediaType) {
+					return nil, handleManifest(ctx, desc)
+				}
+				if !c8dimages.IsIndexType(desc.MediaType) {
+					return nil, nil
 				}
 
 				descs, err := c8dimages.Children(ctx, i.content, desc)

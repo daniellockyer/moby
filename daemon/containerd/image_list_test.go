@@ -2,17 +2,23 @@ package containerd
 
 import (
 	"context"
+	"encoding/json"
 	"math/rand"
+	"os"
 	"path/filepath"
 	"slices"
 	"sort"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/containerd/containerd/v2/core/content"
 	c8dimages "github.com/containerd/containerd/v2/core/images"
+	"github.com/containerd/containerd/v2/core/snapshots"
 	"github.com/containerd/containerd/v2/pkg/namespaces"
+	cerrdefs "github.com/containerd/errdefs"
 	"github.com/containerd/log/logtest"
 	"github.com/containerd/platforms"
 	imagetypes "github.com/moby/moby/api/types/image"
@@ -20,6 +26,8 @@ import (
 	"github.com/moby/moby/v2/daemon/server/imagebackend"
 	"github.com/moby/moby/v2/internal/testutil/specialimage"
 	"github.com/opencontainers/go-digest"
+	"github.com/opencontainers/image-spec/identity"
+	"github.com/opencontainers/image-spec/specs-go"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"gotest.tools/v3/assert"
 	is "gotest.tools/v3/assert/cmp"
@@ -538,4 +546,305 @@ func TestComputeSharedSizeIncludesSharedContentBlobs(t *testing.T) {
 
 	assert.NilError(t, err)
 	assert.Check(t, is.Equal(sharedSize, int64(120)))
+}
+
+type countingContentStore struct {
+	content.Store
+
+	mu       sync.Mutex
+	readerAt map[digest.Digest]int
+	info     map[digest.Digest]int
+}
+
+func newCountingContentStore(base content.Store) *countingContentStore {
+	return &countingContentStore{
+		Store:    base,
+		readerAt: make(map[digest.Digest]int),
+		info:     make(map[digest.Digest]int),
+	}
+}
+
+func (s *countingContentStore) ReaderAt(ctx context.Context, desc ocispec.Descriptor) (content.ReaderAt, error) {
+	s.mu.Lock()
+	s.readerAt[desc.Digest]++
+	s.mu.Unlock()
+	return s.Store.ReaderAt(ctx, desc)
+}
+
+func (s *countingContentStore) Info(ctx context.Context, dgst digest.Digest) (content.Info, error) {
+	s.mu.Lock()
+	s.info[dgst]++
+	s.mu.Unlock()
+	return s.Store.Info(ctx, dgst)
+}
+
+func (s *countingContentStore) resetCounts() {
+	s.mu.Lock()
+	clear(s.readerAt)
+	clear(s.info)
+	s.mu.Unlock()
+}
+
+type countingSnapshotter struct {
+	snapshots.Snapshotter
+
+	mu         sync.Mutex
+	entries    map[string]snapshotTestEntry
+	usageCalls map[string]int
+	statCalls  map[string]int
+}
+
+type snapshotTestEntry struct {
+	usage  snapshots.Usage
+	parent string
+}
+
+func newCountingSnapshotter(entries map[string]snapshotTestEntry) *countingSnapshotter {
+	return &countingSnapshotter{
+		entries:    entries,
+		usageCalls: make(map[string]int),
+		statCalls:  make(map[string]int),
+	}
+}
+
+func (s *countingSnapshotter) Usage(_ context.Context, key string) (snapshots.Usage, error) {
+	s.mu.Lock()
+	s.usageCalls[key]++
+	entry, ok := s.entries[key]
+	s.mu.Unlock()
+	if !ok {
+		return snapshots.Usage{}, cerrdefs.ErrNotFound
+	}
+	return entry.usage, nil
+}
+
+func (s *countingSnapshotter) Stat(_ context.Context, key string) (snapshots.Info, error) {
+	s.mu.Lock()
+	s.statCalls[key]++
+	entry, ok := s.entries[key]
+	s.mu.Unlock()
+	if !ok {
+		return snapshots.Info{}, cerrdefs.ErrNotFound
+	}
+	return snapshots.Info{Name: key, Parent: entry.parent}, nil
+}
+
+type countingContainerStore struct {
+	container.Store
+	listCalls atomic.Int64
+}
+
+func (s *countingContainerStore) List() []*container.Container {
+	s.listCalls.Add(1)
+	return s.Store.List()
+}
+
+func writeImageListTestBlob(t *testing.T, blobsDir string, mediaType string, data []byte) ocispec.Descriptor {
+	t.Helper()
+	dgst := digest.FromBytes(data)
+	assert.NilError(t, os.MkdirAll(blobsDir, 0o755))
+	assert.NilError(t, os.WriteFile(filepath.Join(blobsDir, dgst.Encoded()), data, 0o644))
+	return ocispec.Descriptor{
+		MediaType: mediaType,
+		Digest:    dgst,
+		Size:      int64(len(data)),
+	}
+}
+
+func createTestImageInStore(t *testing.T, ctx context.Context, service *ImageService, blobsDir, name string, created time.Time, labels map[string]string, layerPayloads ...[]byte) (c8dimages.Image, ocispec.Descriptor, ocispec.Manifest, []digest.Digest) {
+	t.Helper()
+
+	layers := make([]ocispec.Descriptor, 0, len(layerPayloads))
+	diffIDs := make([]digest.Digest, 0, len(layerPayloads))
+	for _, payload := range layerPayloads {
+		desc := writeImageListTestBlob(t, blobsDir, ocispec.MediaTypeImageLayer, payload)
+		layers = append(layers, desc)
+		diffIDs = append(diffIDs, desc.Digest)
+	}
+
+	cfgBytes, err := json.Marshal(ocispec.Image{
+		Created:  &created,
+		Platform: platforms.DefaultSpec(),
+		Config: ocispec.ImageConfig{
+			Labels: labels,
+		},
+		RootFS: ocispec.RootFS{
+			Type:    "layers",
+			DiffIDs: diffIDs,
+		},
+	})
+	assert.NilError(t, err)
+	cfgDesc := writeImageListTestBlob(t, blobsDir, ocispec.MediaTypeImageConfig, cfgBytes)
+
+	mfst := ocispec.Manifest{
+		Versioned: specs.Versioned{SchemaVersion: 2},
+		MediaType: ocispec.MediaTypeImageManifest,
+		Config:    cfgDesc,
+		Layers:    layers,
+	}
+	mfstBytes, err := json.Marshal(mfst)
+	assert.NilError(t, err)
+	mfstDesc := writeImageListTestBlob(t, blobsDir, ocispec.MediaTypeImageManifest, mfstBytes)
+
+	img, err := service.images.Create(ctx, c8dimages.Image{
+		Name:   name,
+		Target: mfstDesc,
+	})
+	assert.NilError(t, err)
+
+	chainIDs := identity.ChainIDs(slices.Clone(diffIDs))
+	return img, mfstDesc, mfst, chainIDs
+}
+
+func TestImageListDeduplicatesStoreAndContainerCalls(t *testing.T) {
+	ctx := namespaces.WithNamespace(t.Context(), "testing-"+t.Name())
+	blobsDir := filepath.Join(t.TempDir(), "blobs/sha256")
+
+	cs := newCountingContentStore(&blobsDirContentStore{blobs: blobsDir})
+	service := fakeImageService(t, ctx, cs)
+
+	ctrStore := &countingContainerStore{Store: container.NewMemoryStore()}
+	service.containers = ctrStore
+
+	baseLayer := []byte("shared-base-layer")
+	topLayer1 := []byte("top-layer-image-1")
+	topLayer2 := []byte("top-layer-image-2")
+
+	created1 := time.Unix(1700000100, 0).UTC()
+	created2 := time.Unix(1700000200, 0).UTC()
+
+	_, mfstDesc1, mfst1, chains1 := createTestImageInStore(t, ctx, service, blobsDir, "docker.io/library/app1:latest", created1, map[string]string{"app": "one"}, baseLayer, topLayer1)
+	_, mfstDesc2, mfst2, chains2 := createTestImageInStore(t, ctx, service, blobsDir, "docker.io/library/app2:latest", created2, nil, baseLayer, topLayer2)
+
+	// TwoPlatform exercises OCI index walking (manifest must not be re-read by walkReachableImageManifests).
+	twoPlatIdx, twoPlatDescs, err := specialimage.MultiPlatform(filepath.Dir(filepath.Dir(blobsDir)), "docker.io/library/multi:latest", []ocispec.Platform{
+		{OS: "linux", Architecture: "amd64"},
+		{OS: "linux", Architecture: "arm64"},
+	})
+	assert.NilError(t, err)
+	_, err = service.images.Create(ctx, imagesFromIndex(twoPlatIdx)[0])
+	assert.NilError(t, err)
+
+	// Configure snapshotter with shared base chainID between app1 and app2.
+	assert.Assert(t, is.Equal(chains1[0], chains2[0]))
+	snap := newCountingSnapshotter(map[string]snapshotTestEntry{
+		chains1[0].String(): {usage: snapshots.Usage{Size: 1000}},
+		chains1[1].String(): {usage: snapshots.Usage{Size: 300}, parent: chains1[0].String()},
+		chains2[1].String(): {usage: snapshots.Usage{Size: 500}, parent: chains2[0].String()},
+	})
+	service.snapshotterServices[service.snapshotter] = snap
+
+	// Attach containers to app1 and one platform of multi, plus one container with nil ImageManifest.
+	c1Target := mfstDesc1
+	c2Target := mfstDesc1
+	multiTarget := twoPlatDescs[0]
+	ctrStore.Add("ctr-1", &container.Container{ID: "ctr-1", Created: created1, ImageManifest: &c1Target})
+	ctrStore.Add("ctr-2", &container.Container{ID: "ctr-2", Created: created2, ImageManifest: &c2Target})
+	ctrStore.Add("ctr-multi", &container.Container{ID: "ctr-multi", Created: created2, ImageManifest: &multiTarget})
+	ctrStore.Add("ctr-nil", &container.Container{ID: "ctr-nil", Created: created1})
+
+	cs.resetCounts()
+	summaries, err := service.Images(ctx, imagebackend.ListOptions{
+		Manifests:  true,
+		SharedSize: true,
+	})
+	assert.NilError(t, err)
+	assert.Assert(t, is.Len(summaries, 3))
+
+	// Containers must be listed once per Images() call, not once per manifest.
+	assert.Check(t, is.Equal(ctrStore.listCalls.Load(), int64(1)))
+
+	// Each manifest and config must be read at most once; layers Info-checked at most once.
+	assert.Check(t, is.Equal(cs.readerAt[mfstDesc1.Digest], 1))
+	assert.Check(t, is.Equal(cs.readerAt[mfstDesc2.Digest], 1))
+	assert.Check(t, is.Equal(cs.readerAt[mfst1.Config.Digest], 1))
+	assert.Check(t, is.Equal(cs.readerAt[mfst2.Config.Digest], 1))
+	assert.Check(t, is.Equal(cs.readerAt[twoPlatDescs[0].Digest], 1))
+	assert.Check(t, is.Equal(cs.readerAt[twoPlatDescs[1].Digest], 1))
+	assert.Check(t, is.Equal(cs.info[mfst1.Layers[1].Digest], 1))
+	assert.Check(t, is.Equal(cs.info[mfst2.Layers[1].Digest], 1))
+
+	// Shared base snapshot must be queried only once across both images and SharedSize.
+	assert.Check(t, is.Equal(snap.usageCalls[chains1[0].String()], 1))
+	assert.Check(t, is.Equal(snap.statCalls[chains1[0].String()], 1))
+	assert.Check(t, is.Equal(snap.usageCalls[chains1[1].String()], 1))
+	assert.Check(t, is.Equal(snap.usageCalls[chains2[1].String()], 1))
+
+	byID := make(map[string]imagetypes.Summary, len(summaries))
+	for _, s := range summaries {
+		byID[s.ID] = s
+	}
+
+	app1 := byID[mfstDesc1.Digest.String()]
+	expectedContent1 := mfstDesc1.Size + mfst1.Config.Size + mfst1.Layers[0].Size + mfst1.Layers[1].Size
+	assert.Check(t, is.Equal(app1.Created, created1.Unix()))
+	assert.Check(t, is.DeepEqual(app1.Labels, map[string]string{"app": "one"}))
+	assert.Check(t, is.Equal(app1.Size, expectedContent1+1300))
+	assert.Check(t, is.Equal(app1.SharedSize, int64(1000)+mfst1.Layers[0].Size))
+	assert.Check(t, is.Equal(app1.Containers, int64(2)))
+	assert.Check(t, is.DeepEqual(app1.Manifests[0].ImageData.Containers, []string{"ctr-2", "ctr-1"}))
+
+	app2 := byID[mfstDesc2.Digest.String()]
+	expectedContent2 := mfstDesc2.Size + mfst2.Config.Size + mfst2.Layers[0].Size + mfst2.Layers[1].Size
+	assert.Check(t, is.Equal(app2.Created, created2.Unix()))
+	assert.Check(t, is.DeepEqual(app2.Labels, map[string]string{}))
+	assert.Check(t, is.Equal(app2.Size, expectedContent2+1500))
+	assert.Check(t, is.Equal(app2.SharedSize, int64(1000)+mfst2.Layers[0].Size))
+	assert.Check(t, is.Equal(app2.Containers, int64(0)))
+}
+
+func TestImageListEdgeCases(t *testing.T) {
+	ctx := namespaces.WithNamespace(t.Context(), "testing-"+t.Name())
+
+	t.Run("missing ancestor snapshot reports zero unpacked size", func(t *testing.T) {
+		blobsDir := filepath.Join(t.TempDir(), "blobs/sha256")
+		cs := &blobsDirContentStore{blobs: blobsDir}
+		service := fakeImageService(t, ctx, cs)
+
+		_, mfstDesc, mfst, chains := createTestImageInStore(t, ctx, service, blobsDir, "docker.io/library/broken-snap:latest", time.Now().UTC(), nil, []byte("base"), []byte("top"))
+
+		// Top snapshot exists, but its parent is missing.
+		service.snapshotterServices[service.snapshotter] = newCountingSnapshotter(map[string]snapshotTestEntry{
+			chains[1].String(): {usage: snapshots.Usage{Size: 500}, parent: chains[0].String()},
+		})
+
+		all, err := service.Images(ctx, imagebackend.ListOptions{Manifests: true, SharedSize: true})
+		assert.NilError(t, err)
+		assert.Assert(t, is.Len(all, 1))
+
+		expectedContent := mfstDesc.Size + mfst.Config.Size + mfst.Layers[0].Size + mfst.Layers[1].Size
+		assert.Check(t, is.Equal(all[0].Size, expectedContent))
+		assert.Check(t, is.Equal(all[0].Manifests[0].ImageData.Size.Unpacked, int64(0)))
+	})
+
+	t.Run("scratch image with no layers", func(t *testing.T) {
+		blobsDir := filepath.Join(t.TempDir(), "blobs/sha256")
+		cs := &blobsDirContentStore{blobs: blobsDir}
+		service := fakeImageService(t, ctx, cs)
+
+		_, mfstDesc, mfst, _ := createTestImageInStore(t, ctx, service, blobsDir, "docker.io/library/scratch:latest", time.Now().UTC(), map[string]string{"k": "v"})
+
+		all, err := service.Images(ctx, imagebackend.ListOptions{Manifests: true, SharedSize: true})
+		assert.NilError(t, err)
+		assert.Assert(t, is.Len(all, 1))
+		assert.Check(t, is.Equal(all[0].Size, mfstDesc.Size+mfst.Config.Size))
+		assert.Check(t, is.DeepEqual(all[0].Labels, map[string]string{"k": "v"}))
+		assert.Check(t, all[0].Manifests[0].Available)
+	})
+
+	t.Run("missing config blob keeps layer content size and marks unavailable", func(t *testing.T) {
+		blobsDir := filepath.Join(t.TempDir(), "blobs/sha256")
+		cs := &blobsDirContentStore{blobs: blobsDir}
+		service := fakeImageService(t, ctx, cs)
+
+		_, mfstDesc, mfst, _ := createTestImageInStore(t, ctx, service, blobsDir, "docker.io/library/missing-cfg:latest", time.Now().UTC(), nil, []byte("layer-data"))
+		assert.NilError(t, cs.Delete(ctx, mfst.Config.Digest))
+
+		all, err := service.Images(ctx, imagebackend.ListOptions{Manifests: true, SharedSize: true})
+		assert.NilError(t, err)
+		assert.Assert(t, is.Len(all, 1))
+		assert.Check(t, !all[0].Manifests[0].Available)
+		assert.Check(t, is.Equal(all[0].Size, mfstDesc.Size+mfst.Layers[0].Size))
+		assert.Check(t, is.Equal(all[0].Manifests[0].Size.Content, mfstDesc.Size+mfst.Layers[0].Size))
+	})
 }
