@@ -144,20 +144,30 @@ type messageRing struct {
 	sizeBytes int64 // current buffer size
 	maxBytes  int64 // max buffer size
 	queue     []*Message
+	head      int // index of the oldest queued message
+	count     int // number of messages currently in queue
 	closed    bool
 }
 
 func newRing(maxBytes int64) *messageRing {
-	queueSize := 1000
-	if maxBytes == 0 || maxBytes == 1 {
-		// With 0 or 1 max byte size, the maximum size of the queue would only ever be 1
-		// message long.
+	queueSize := 1024
+	if maxBytes <= 1 {
+		// With maxBytes <= 1, non-empty messages can only occupy 1 slot at a time.
+		// The ring still grows dynamically if multiple zero-byte messages are enqueued.
 		queueSize = 1
 	}
 
-	r := &messageRing{queue: make([]*Message, 0, queueSize), maxBytes: maxBytes}
+	r := &messageRing{queue: make([]*Message, queueSize), maxBytes: maxBytes}
 	r.wait = sync.NewCond(&r.mu)
 	return r
+}
+
+func (r *messageRing) grow() {
+	newQueue := make([]*Message, len(r.queue)*2)
+	n := copy(newQueue, r.queue[r.head:])
+	copy(newQueue[n:], r.queue[:r.head])
+	r.queue = newQueue
+	r.head = 0
 }
 
 // Enqueue adds a message to the buffer queue
@@ -171,12 +181,20 @@ func (r *messageRing) Enqueue(m *Message) error {
 	if r.closed {
 		return errClosed
 	}
-	if mSize+r.sizeBytes > r.maxBytes && len(r.queue) > 0 {
+	if mSize+r.sizeBytes > r.maxBytes && r.count > 0 {
 		r.wait.Signal()
 		return nil
 	}
 
-	r.queue = append(r.queue, m)
+	if r.count == len(r.queue) {
+		r.grow()
+	}
+	tail := r.head + r.count
+	if tail >= len(r.queue) {
+		tail -= len(r.queue)
+	}
+	r.queue[tail] = m
+	r.count++
 	r.sizeBytes += mSize
 	r.wait.Signal()
 	return nil
@@ -188,7 +206,7 @@ func (r *messageRing) Enqueue(m *Message) error {
 func (r *messageRing) Dequeue() (*Message, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for len(r.queue) == 0 && !r.closed {
+	for r.count == 0 && !r.closed {
 		r.wait.Wait()
 	}
 
@@ -196,8 +214,17 @@ func (r *messageRing) Dequeue() (*Message, error) {
 		return nil, errClosed
 	}
 
-	msg := r.queue[0]
-	r.queue = r.queue[1:]
+	msg := r.queue[r.head]
+	r.queue[r.head] = nil
+	r.count--
+	if r.count == 0 {
+		r.head = 0
+	} else {
+		r.head++
+		if r.head == len(r.queue) {
+			r.head = 0
+		}
+	}
 	r.sizeBytes -= int64(len(msg.Line))
 	return msg, nil
 }
@@ -222,9 +249,13 @@ func (r *messageRing) Close() {
 func (r *messageRing) Drain() []*Message {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	ls := make([]*Message, 0, len(r.queue))
-	ls = append(ls, r.queue...)
+	ls := make([]*Message, r.count)
+	n := copy(ls, r.queue[r.head:])
+	copy(ls[n:], r.queue[:r.count-n])
+	clear(r.queue[r.head : r.head+n])
+	clear(r.queue[:r.count-n])
+	r.head = 0
+	r.count = 0
 	r.sizeBytes = 0
-	r.queue = r.queue[:0]
 	return ls
 }

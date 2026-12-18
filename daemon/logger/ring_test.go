@@ -4,8 +4,13 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"gotest.tools/v3/assert"
+	is "gotest.tools/v3/assert/cmp"
 )
 
 type mockLogger struct{ c chan *Message }
@@ -87,8 +92,8 @@ func TestRingCap(t *testing.T) {
 	if string(m.Line) != "hello world" {
 		t.Fatalf("got unexpected message: %s", string(m.Line))
 	}
-	if len(r.queue) != 0 {
-		t.Fatalf("expected queue to be empty, got: %d", len(r.queue))
+	if r.count != 0 {
+		t.Fatalf("expected queue to be empty, got: %d", r.count)
 	}
 }
 
@@ -101,8 +106,8 @@ func TestRingClose(t *testing.T) {
 	if err := r.Enqueue(&Message{}); !errors.Is(err, errClosed) {
 		t.Fatalf("expected errClosed, got: %v", err)
 	}
-	if len(r.queue) != 1 {
-		t.Fatal("expected empty queue")
+	if r.count != 1 {
+		t.Fatalf("expected 1 queued message, got: %d", r.count)
 	}
 	if m, err := r.Dequeue(); err == nil || m != nil {
 		t.Fatal("expected err on Dequeue after close")
@@ -145,11 +150,343 @@ func TestRingDrain(t *testing.T) {
 	}
 }
 
+func assertQueuePointersCleared(t *testing.T, r *messageRing) {
+	t.Helper()
+	for i, slot := range r.queue {
+		if slot != nil {
+			t.Fatalf("expected slot %d to be cleared, got %p", i, slot)
+		}
+	}
+}
+
+func TestRingWraparoundAndReuse(t *testing.T) {
+	r := newRing(defaultRingMaxSize)
+	initialCap := len(r.queue)
+	const prefill = 500
+	const cycles = 4000
+
+	for i := range prefill {
+		assert.NilError(t, r.Enqueue(&Message{Line: []byte(strconv.Itoa(i))}))
+	}
+
+	for i := range cycles {
+		next := prefill + i
+		assert.NilError(t, r.Enqueue(&Message{Line: []byte(strconv.Itoa(next))}))
+		prevHead := r.head
+		msg, err := r.Dequeue()
+		assert.NilError(t, err)
+		assert.Check(t, is.Equal(string(msg.Line), strconv.Itoa(i)))
+		// Popped slot must be cleared immediately so the ring does not retain dequeued messages.
+		assert.Check(t, r.queue[prevHead] == nil)
+	}
+
+	// Steady-state alternating traffic must reuse the existing backing slice without growing.
+	assert.Check(t, is.Equal(len(r.queue), initialCap))
+	assert.Check(t, is.Equal(r.count, prefill))
+
+	// Drain remaining messages in FIFO order.
+	for i := range prefill {
+		msg, err := r.Dequeue()
+		assert.NilError(t, err)
+		assert.Check(t, is.Equal(string(msg.Line), strconv.Itoa(cycles+i)))
+	}
+	assert.Check(t, is.Equal(r.count, 0))
+	assert.Check(t, is.Equal(r.head, 0))
+	assert.Check(t, is.Equal(r.sizeBytes, int64(0)))
+	assertQueuePointersCleared(t, r)
+}
+
+func TestRingSteadyStateZeroAllocs(t *testing.T) {
+	msg := &Message{Line: []byte("hello humans and everyone else!")}
+	for _, depth := range []int{0, 64} {
+		t.Run("depth="+strconv.Itoa(depth), func(t *testing.T) {
+			r := newRing(defaultRingMaxSize)
+			for range depth {
+				assert.NilError(t, r.Enqueue(msg))
+			}
+			// Warm past initial capacity to prove steady-state reuse.
+			for range 2048 {
+				assert.NilError(t, r.Enqueue(msg))
+				_, err := r.Dequeue()
+				assert.NilError(t, err)
+			}
+
+			allocs := testing.AllocsPerRun(1000, func() {
+				if err := r.Enqueue(msg); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := r.Dequeue(); err != nil {
+					t.Fatal(err)
+				}
+			})
+			assert.Check(t, is.Equal(allocs, float64(0)))
+		})
+	}
+}
+
+func TestRingGrowWrappedAndUnwrapped(t *testing.T) {
+	t.Run("wrapped growth", func(t *testing.T) {
+		r := newRing(5000)
+		initialCap := len(r.queue)
+		assert.Assert(t, initialCap > 10)
+
+		// Advance head into the middle of the backing slice.
+		const advance = 400
+		for i := range advance + 200 {
+			assert.NilError(t, r.Enqueue(&Message{Source: strconv.Itoa(i), Line: []byte("a")}))
+		}
+		for i := range advance {
+			m, err := r.Dequeue()
+			assert.NilError(t, err)
+			assert.Check(t, is.Equal(m.Source, strconv.Itoa(i)))
+		}
+		assert.Check(t, is.Equal(r.head, advance))
+
+		// Enqueue enough messages to wrap around and exceed initialCap, triggering grow().
+		const extra = 1200
+		for i := range extra {
+			id := advance + 200 + i
+			assert.NilError(t, r.Enqueue(&Message{Source: strconv.Itoa(id), Line: []byte("a")}))
+		}
+		assert.Check(t, len(r.queue) >= 200+extra)
+		assert.Check(t, is.Equal(r.count, 200+extra))
+		assert.Check(t, is.Equal(r.sizeBytes, int64(200+extra)))
+
+		// Verify exact FIFO order across the grown slice.
+		for i := range 200 + extra {
+			m, err := r.Dequeue()
+			assert.NilError(t, err)
+			assert.Check(t, is.Equal(m.Source, strconv.Itoa(advance+i)))
+		}
+		assert.Check(t, is.Equal(r.count, 0))
+		assert.Check(t, is.Equal(r.sizeBytes, int64(0)))
+		assertQueuePointersCleared(t, r)
+	})
+
+	t.Run("zero-byte messages with maxBytes=0 and 1", func(t *testing.T) {
+		for _, maxBytes := range []int64{0, 1} {
+			r := newRing(maxBytes)
+			assert.Check(t, is.Equal(len(r.queue), 1))
+
+			// Empty lines have 0 bytes, so multiple can be queued and must grow the ring.
+			for i := range 10 {
+				assert.NilError(t, r.Enqueue(&Message{Source: strconv.Itoa(i)}))
+			}
+			assert.Check(t, is.Equal(r.count, 10))
+			assert.Check(t, is.Equal(r.sizeBytes, int64(0)))
+
+			for i := range 10 {
+				m, err := r.Dequeue()
+				assert.NilError(t, err)
+				assert.Check(t, is.Equal(m.Source, strconv.Itoa(i)))
+			}
+			assertQueuePointersCleared(t, r)
+		}
+	})
+}
+
+func TestRingDrainWrappedAndClearsPointers(t *testing.T) {
+	r := newRing(5000)
+	initialCap := len(r.queue)
+
+	// Move head near the end of the backing slice so subsequent enqueues wrap around.
+	advance := initialCap - 3
+	for i := range advance + 2 {
+		assert.NilError(t, r.Enqueue(&Message{Source: strconv.Itoa(i), Line: []byte("x")}))
+	}
+	for i := range advance {
+		m, err := r.Dequeue()
+		assert.NilError(t, err)
+		assert.Check(t, is.Equal(m.Source, strconv.Itoa(i)))
+	}
+	assert.Check(t, is.Equal(r.head, advance))
+
+	// Enqueue 5 more: 1 goes to end of slice, 4 wrap to indices 0..3.
+	for i := range 5 {
+		id := advance + 2 + i
+		assert.NilError(t, r.Enqueue(&Message{Source: strconv.Itoa(id), Line: []byte("x")}))
+	}
+	assert.Check(t, r.head+r.count > len(r.queue))
+
+	drained := r.Drain()
+	assert.Assert(t, is.Len(drained, 7))
+	for i, m := range drained {
+		assert.Check(t, is.Equal(m.Source, strconv.Itoa(advance+i)))
+	}
+	assert.Check(t, is.Equal(r.count, 0))
+	assert.Check(t, is.Equal(r.head, 0))
+	assert.Check(t, is.Equal(r.sizeBytes, int64(0)))
+	assertQueuePointersCleared(t, r)
+
+	// Ring remains usable after Drain when not closed.
+	assert.NilError(t, r.Enqueue(&Message{Line: []byte("after-drain")}))
+	m, err := r.Dequeue()
+	assert.NilError(t, err)
+	assert.Check(t, is.Equal(string(m.Line), "after-drain"))
+	assertQueuePointersCleared(t, r)
+}
+
+func TestRingOversizedAndByteCapBoundaries(t *testing.T) {
+	r := newRing(5)
+
+	// Oversized message accepted when empty.
+	assert.NilError(t, r.Enqueue(&Message{Line: []byte("0123456789")}))
+	assert.Check(t, is.Equal(r.count, 1))
+	assert.Check(t, is.Equal(r.sizeBytes, int64(10)))
+
+	// Even a 0-byte message is dropped while an oversized message occupies the buffer.
+	assert.NilError(t, r.Enqueue(&Message{Line: nil}))
+	assert.Check(t, is.Equal(r.count, 1))
+
+	m, err := r.Dequeue()
+	assert.NilError(t, err)
+	assert.Check(t, is.Equal(string(m.Line), "0123456789"))
+	assert.Check(t, is.Equal(r.sizeBytes, int64(0)))
+
+	// Exact byte cap boundary: 2 + 3 == 5 accepted, +1 byte dropped, +0 byte accepted.
+	assert.NilError(t, r.Enqueue(&Message{Line: []byte("ab")}))
+	assert.NilError(t, r.Enqueue(&Message{Line: []byte("cde")}))
+	assert.NilError(t, r.Enqueue(&Message{Line: []byte("f")})) // dropped (6 > 5)
+	assert.NilError(t, r.Enqueue(&Message{Line: []byte("")}))  // accepted (5 <= 5)
+
+	ls := r.Drain()
+	assert.Assert(t, is.Len(ls, 3))
+	assert.Check(t, is.Equal(string(ls[0].Line), "ab"))
+	assert.Check(t, is.Equal(string(ls[1].Line), "cde"))
+	assert.Check(t, is.Equal(string(ls[2].Line), ""))
+	assertQueuePointersCleared(t, r)
+}
+
+func TestRingCloseWakesMultipleWaiters(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newRing(defaultRingMaxSize)
+		for range 4 {
+			go func() {
+				m, err := r.Dequeue()
+				assert.Check(t, m == nil)
+				assert.Check(t, errors.Is(err, errClosed))
+			}()
+		}
+		synctest.Wait()
+		r.Close()
+		r.Close()
+	})
+}
+
+func TestRingConcurrentProducerConsumer(t *testing.T) {
+	r := newRing(4096)
+	const (
+		producers   = 4
+		perProducer = 2000
+	)
+
+	lastSeen := make([]int, producers)
+	for i := range lastSeen {
+		lastSeen[i] = -1
+	}
+	var consumed int
+	var consumerWG sync.WaitGroup
+	consumerWG.Go(func() {
+		for {
+			m, err := r.Dequeue()
+			if errors.Is(err, errClosed) {
+				break
+			}
+			if err != nil {
+				t.Errorf("unexpected dequeue error: %v", err)
+				return
+			}
+			pid, err := strconv.Atoi(m.Source)
+			if err != nil {
+				t.Errorf("invalid producer id %q: %v", m.Source, err)
+				return
+			}
+			seq, err := strconv.Atoi(string(m.Line))
+			if err != nil {
+				t.Errorf("invalid sequence %q: %v", string(m.Line), err)
+				return
+			}
+			// Messages from a given producer must remain strictly ordered despite drops.
+			if seq <= lastSeen[pid] {
+				t.Errorf("out-of-order message for producer %d: %d <= %d", pid, seq, lastSeen[pid])
+				return
+			}
+			lastSeen[pid] = seq
+			consumed++
+		}
+	})
+
+	var producerWG sync.WaitGroup
+	for pid := range producers {
+		producerWG.Go(func() {
+			src := strconv.Itoa(pid)
+			for seq := range perProducer {
+				if err := r.Enqueue(&Message{Source: src, Line: []byte(strconv.Itoa(seq))}); err != nil {
+					t.Errorf("unexpected enqueue error: %v", err)
+					return
+				}
+			}
+		})
+	}
+
+	producerWG.Wait()
+	r.Close()
+	consumerWG.Wait()
+
+	drained := r.Drain()
+	for _, m := range drained {
+		pid, err := strconv.Atoi(m.Source)
+		assert.NilError(t, err)
+		seq, err := strconv.Atoi(string(m.Line))
+		assert.NilError(t, err)
+		assert.Assert(t, seq > lastSeen[pid], "out-of-order drained message for producer %d: %d <= %d", pid, seq, lastSeen[pid])
+		lastSeen[pid] = seq
+	}
+	assert.Check(t, consumed+len(drained) > 0)
+	assert.Check(t, is.Equal(r.count, 0))
+	assert.Check(t, is.Equal(r.sizeBytes, int64(0)))
+	assertQueuePointersCleared(t, r)
+}
+
 type nopLogger struct{}
 
 func (nopLogger) Name() string       { return "nopLogger" }
 func (nopLogger) Close() error       { return nil }
 func (nopLogger) Log(*Message) error { return nil }
+
+func BenchmarkMessageRingAlternating(b *testing.B) {
+	msg := &Message{Line: []byte("hello humans and everyone else!")}
+	for _, depth := range []int{0, 64} {
+		b.Run("depth="+strconv.Itoa(depth), func(b *testing.B) {
+			r := newRing(defaultRingMaxSize)
+			for range depth {
+				if err := r.Enqueue(msg); err != nil {
+					b.Fatal(err)
+				}
+			}
+			// Warm past the initial backing slice capacity so b.Loop measures steady state.
+			for range 1024 {
+				if err := r.Enqueue(msg); err != nil {
+					b.Fatal(err)
+				}
+				if _, err := r.Dequeue(); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.SetBytes(int64(len(msg.Line)))
+			b.ReportAllocs()
+
+			for b.Loop() {
+				if err := r.Enqueue(msg); err != nil {
+					b.Fatal(err)
+				}
+				if _, err := r.Dequeue(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
 
 func BenchmarkRingLoggerThroughputNoReceiver(b *testing.B) {
 	mockLog := &mockLogger{make(chan *Message)}
